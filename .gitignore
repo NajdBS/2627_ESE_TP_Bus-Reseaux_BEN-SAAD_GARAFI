@@ -1,0 +1,30 @@
+# Build artifacts & CMake output
+build/
+cmake-build-*/
+Debug/
+Release/
+
+# Compiled binaries & object files
+*.elf
+*.bin
+*.hex
+*.srec
+*.map
+*.list
+*.lst
+*.o
+*.obj
+*.d
+*.su
+*.cyclo
+*.a
+
+# STM32CubeIDE / Eclipse local settings & launch configs
+.settings/
+*.launch
+
+# Temporary & OS files
+*.tmp
+*.bak
+Thumbs.db
+.DS_Store
