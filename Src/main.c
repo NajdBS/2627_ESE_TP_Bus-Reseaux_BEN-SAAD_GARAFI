@@ -26,6 +26,8 @@
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
 #include <stdint.h>
+#include <string.h>
+#include <stdlib.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -105,6 +107,17 @@ static BMP280_S32_t t_fine = 0;
 
 uint16_t adxl345_addr = 0U;
 uint16_t mpu9250_addr = 0U;
+uint8_t  bmp280_found = 0U;
+
+/* Variables TP2 : reception UART1 (Raspberry Pi) */
+uint8_t rx_byte = 0;
+char rx_buf[32];
+uint8_t rx_idx = 0;
+volatile uint8_t cmd_ready = 0;
+
+int32_t last_temp_c100 = 0;
+uint32_t last_press_pa = 0;
+int32_t coeff_k = 100; /* K en centiemes (100 = 1.00) */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -115,15 +128,17 @@ static HAL_StatusTypeDef I2C_WriteReg(uint16_t devAddr, uint8_t regAddr, uint8_t
 static uint16_t U16_LE(const uint8_t *buf, uint8_t offset);
 static int16_t  S16_LE(const uint8_t *buf, uint8_t offset);
 static int16_t  S16_BE(const uint8_t *buf, uint8_t offset);
-static void print_val2(int32_t val_x100);
-static void print_xyz_unit(const char *label, const char *unit, int16_t x, int16_t y, int16_t z, int32_t scale);
+void print_val2(int32_t val_x100);
+void print_xyz_unit(const char *label, const char *unit, int16_t x, int16_t y, int16_t z, int32_t scale);
 static BMP280_S32_t bmp280_compensate_T_int32(BMP280_S32_t adc_T);
 static BMP280_U32_t bmp280_compensate_P_int32(BMP280_S32_t adc_P);
 static HAL_StatusTypeDef ADXL345_Init(void);
-static HAL_StatusTypeDef ADXL345_ReadXYZ(int16_t *ax, int16_t *ay, int16_t *az);
+HAL_StatusTypeDef ADXL345_ReadXYZ(int16_t *ax, int16_t *ay, int16_t *az);
 static HAL_StatusTypeDef MPU9250_Init(void);
-static HAL_StatusTypeDef MPU9250_ReadAccelGyro(int16_t *ax, int16_t *ay, int16_t *az,
-                                               int16_t *gx, int16_t *gy, int16_t *gz);
+HAL_StatusTypeDef MPU9250_ReadAccelGyro(int16_t *ax, int16_t *ay, int16_t *az,
+                                        int16_t *gx, int16_t *gy, int16_t *gz);
+static uint8_t BMP280_ReadMeasure(int32_t *temp_c100, uint32_t *press_pa);
+static void Handle_RPi_Command(char *cmd);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -162,11 +177,12 @@ int main(void)
   MX_GPIO_Init();
   MX_I2C1_Init();
   MX_USART2_UART_Init();
+  MX_USART1_UART_Init();
   /* USER CODE BEGIN 2 */
-  printf("\r\n--- TP1 Bus I2C ---\r\n");
+  printf("\r\n--- TP1/TP2 Bus I2C + UART ---\r\n");
 
   const uint16_t candidates[2] = {BMP280_ADDR_LOW, BMP280_ADDR_HIGH};
-  uint8_t found = 0U;
+  bmp280_found = 0U;
   for (uint8_t i = 0U; i < 2U; i++)
   {
     uint8_t id_probe = 0U;
@@ -174,12 +190,12 @@ int main(void)
         (id_probe == BMP280_CHIP_ID))
     {
       bmp280_addr = candidates[i];
-      found = 1U;
+      bmp280_found = 1U;
       break;
     }
   }
 
-  if (found != 0U)
+  if (bmp280_found != 0U)
   {
     printf("BMP280 OK (addr=0x%02X, ID=0x%02X)\r\n", bmp280_addr, BMP280_CHIP_ID);
 
@@ -224,66 +240,26 @@ int main(void)
   }
 
   /* Recherche de l'accelerometre sur le meme bus I2C1 */
-  uint8_t adxl_ok = (ADXL345_Init() == HAL_OK) ? 1U : 0U;
-  uint8_t mpu_ok  = 0U;
-  if (adxl_ok == 0U)
+  if (ADXL345_Init() != HAL_OK)
   {
-    mpu_ok = (MPU9250_Init() == HAL_OK) ? 1U : 0U;
+    MPU9250_Init();
   }
+
+  /* Lancement de la reception sur USART1 (Raspberry Pi) */
+  HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
+  printf("UART1 pret (115200 bauds)\r\n");
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    uint8_t raw[BMP280_RAW_DATA_LEN] = {0};
-    if ((found != 0U) && (I2C_ReadReg(bmp280_addr, BMP280_REG_PRESS_MSB, raw, BMP280_RAW_DATA_LEN) == HAL_OK))
+    if (cmd_ready)
     {
-      int32_t adc_P = (int32_t)(((uint32_t)raw[0] << 12) | ((uint32_t)raw[1] << 4) | ((uint32_t)raw[2] >> 4));
-      int32_t adc_T = (int32_t)(((uint32_t)raw[3] << 12) | ((uint32_t)raw[4] << 4) | ((uint32_t)raw[5] >> 4));
-
-      BMP280_S32_t temp_c100 = bmp280_compensate_T_int32(adc_T);
-      BMP280_U32_t press_pa  = bmp280_compensate_P_int32(adc_P);
-
-      printf("T = ");
-      print_val2((int32_t)temp_c100);
-      printf(" C | P = %lu.%02lu hPa (%lu Pa)\r\n",
-             (unsigned long)(press_pa / 100UL), (unsigned long)(press_pa % 100UL),
-             (unsigned long)press_pa);
+      Handle_RPi_Command(rx_buf);
+      rx_idx = 0;
+      cmd_ready = 0;
     }
-    else if (found != 0U)
-    {
-      printf("Erreur lecture BMP280\r\n");
-    }
-
-    if (adxl_ok != 0U)
-    {
-      int16_t ax = 0, ay = 0, az = 0;
-      if (ADXL345_ReadXYZ(&ax, &ay, &az) == HAL_OK)
-      {
-        print_xyz_unit("Accel ADXL345", "g", ax, ay, az, ADXL345_LSB_PER_G);
-      }
-      else
-      {
-        printf("Erreur lecture ADXL345\r\n");
-      }
-    }
-    else if (mpu_ok != 0U)
-    {
-      int16_t ax = 0, ay = 0, az = 0;
-      int16_t gx = 0, gy = 0, gz = 0;
-      if (MPU9250_ReadAccelGyro(&ax, &ay, &az, &gx, &gy, &gz) == HAL_OK)
-      {
-        print_xyz_unit("Accel MPU9250", "g", ax, ay, az, MPU9250_LSB_PER_G);
-        print_xyz_unit("Gyro  MPU9250", "deg/s", gx, gy, gz, MPU9250_GYRO_LSB_PER_DPS);
-      }
-      else
-      {
-        printf("Erreur lecture MPU9250\r\n");
-      }
-    }
-
-    HAL_Delay(1000U);
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -376,7 +352,7 @@ static int16_t S16_BE(const uint8_t *buf, uint8_t offset)
   return (int16_t)(((uint16_t)buf[offset] << 8) | buf[offset + 1U]);
 }
 
-static void print_val2(int32_t val_x100)
+void print_val2(int32_t val_x100)
 {
   if (val_x100 < 0)
   {
@@ -386,7 +362,7 @@ static void print_val2(int32_t val_x100)
   printf("%ld.%02ld", (long)(val_x100 / 100), (long)(val_x100 % 100));
 }
 
-static void print_xyz_unit(const char *label, const char *unit, int16_t x, int16_t y, int16_t z, int32_t scale)
+void print_xyz_unit(const char *label, const char *unit, int16_t x, int16_t y, int16_t z, int32_t scale)
 {
   int32_t vx = ((int32_t)x * 100) / scale;
   int32_t vy = ((int32_t)y * 100) / scale;
@@ -472,7 +448,7 @@ static HAL_StatusTypeDef ADXL345_Init(void)
   return I2C_WriteReg(adxl345_addr, ADXL345_REG_POWER_CTL, ADXL345_MEASURE_BIT);
 }
 
-static HAL_StatusTypeDef ADXL345_ReadXYZ(int16_t *ax, int16_t *ay, int16_t *az)
+HAL_StatusTypeDef ADXL345_ReadXYZ(int16_t *ax, int16_t *ay, int16_t *az)
 {
   uint8_t raw[6] = {0};
   if (I2C_ReadReg(adxl345_addr, ADXL345_REG_DATAX0, raw, 6U) != HAL_OK)
@@ -516,8 +492,8 @@ static HAL_StatusTypeDef MPU9250_Init(void)
 }
 
 /* Lecture en rafale des 14 octets depuis 0x3B : Accel (0..5), Temp (6..7), Gyro (8..13) */
-static HAL_StatusTypeDef MPU9250_ReadAccelGyro(int16_t *ax, int16_t *ay, int16_t *az,
-                                               int16_t *gx, int16_t *gy, int16_t *gz)
+HAL_StatusTypeDef MPU9250_ReadAccelGyro(int16_t *ax, int16_t *ay, int16_t *az,
+                                        int16_t *gx, int16_t *gy, int16_t *gz)
 {
   uint8_t raw[14] = {0};
   if (I2C_ReadReg(mpu9250_addr, MPU9250_REG_ACCEL_XOUT_H, raw, 14U) != HAL_OK)
@@ -532,6 +508,120 @@ static HAL_StatusTypeDef MPU9250_ReadAccelGyro(int16_t *ax, int16_t *ay, int16_t
   *gy = S16_BE(raw, 10U);
   *gz = S16_BE(raw, 12U);
   return HAL_OK;
+}
+
+/* Lecture et compensation temperature + pression du BMP280 */
+static uint8_t BMP280_ReadMeasure(int32_t *temp_c100, uint32_t *press_pa)
+{
+  uint8_t raw[BMP280_RAW_DATA_LEN] = {0};
+  if (I2C_ReadReg(bmp280_addr, BMP280_REG_PRESS_MSB, raw, BMP280_RAW_DATA_LEN) != HAL_OK)
+  {
+    return 0U;
+  }
+
+  int32_t adc_P = (int32_t)(((uint32_t)raw[0] << 12) | ((uint32_t)raw[1] << 4) | ((uint32_t)raw[2] >> 4));
+  int32_t adc_T = (int32_t)(((uint32_t)raw[3] << 12) | ((uint32_t)raw[4] << 4) | ((uint32_t)raw[5] >> 4));
+
+  *temp_c100 = (int32_t)bmp280_compensate_T_int32(adc_T);
+  *press_pa  = (uint32_t)bmp280_compensate_P_int32(adc_P);
+  return 1U;
+}
+
+/* Traitement des commandes recues du Raspberry Pi */
+static void Handle_RPi_Command(char *cmd)
+{
+  /* Affiche la commande recue sur le terminal PC (USART2) */
+  HAL_UART_Transmit(&huart2, (uint8_t *)"> ", 2, 100);
+  HAL_UART_Transmit(&huart2, (uint8_t *)cmd, (uint16_t)strlen(cmd), 100);
+  HAL_UART_Transmit(&huart2, (uint8_t *)" -> ", 4, 100);
+
+  if (strcmp(cmd, "GET_T") == 0)
+  {
+    if (bmp280_found != 0U)
+    {
+      BMP280_ReadMeasure(&last_temp_c100, &last_press_pa);
+    }
+    int32_t t = last_temp_c100;
+    char sign = '+';
+    if (t < 0)
+    {
+      sign = '-';
+      t = -t;
+    }
+    printf("T=%c%02ld.%02ld_C\r\n", sign, (long)(t / 100), (long)(t % 100));
+  }
+  else if (strcmp(cmd, "GET_P") == 0)
+  {
+    if (bmp280_found != 0U)
+    {
+      BMP280_ReadMeasure(&last_temp_c100, &last_press_pa);
+    }
+    printf("P=%06luPa\r\n", (unsigned long)last_press_pa);
+  }
+  else if (strncmp(cmd, "SET_K=", 6) == 0)
+  {
+    coeff_k = atoi(cmd + 6);
+    printf("SET_K=OK\r\n");
+  }
+  else if (strcmp(cmd, "GET_K") == 0)
+  {
+    int32_t k = (coeff_k < 0) ? -coeff_k : coeff_k;
+    printf("K=%02ld.%02ld000\r\n", (long)(k / 100), (long)(k % 100));
+  }
+  else if (strcmp(cmd, "GET_A") == 0)
+  {
+    if (bmp280_found != 0U)
+    {
+      BMP280_ReadMeasure(&last_temp_c100, &last_press_pa);
+    }
+    int32_t angle = last_temp_c100 * coeff_k;
+    if (angle < 0)
+    {
+      angle = -angle;
+    }
+    printf("A=%03ld.%04ld\r\n", (long)(angle / 10000), (long)(angle % 10000));
+  }
+  else
+  {
+    printf("ERR\r\n");
+  }
+}
+
+/* Reception UART1 octet par octet sous interruption */
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART1)
+  {
+    if (!cmd_ready)
+    {
+      if ((rx_byte == '\r') || (rx_byte == '\n'))
+      {
+        if (rx_idx > 0U)
+        {
+          rx_buf[rx_idx] = '\0';
+          cmd_ready = 1U;
+        }
+      }
+      else if (((rx_byte == '\b') || (rx_byte == 0x7FU)) && (rx_idx > 0U))
+      {
+        rx_idx--;
+      }
+      else if ((rx_byte >= 32U) && (rx_byte <= 126U) && (rx_idx < (sizeof(rx_buf) - 1U)))
+      {
+        rx_buf[rx_idx++] = (char)rx_byte;
+      }
+    }
+    HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
+  }
+}
+
+/* Rearme l'UART1 en cas d'erreur de ligne */
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART1)
+  {
+    HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
+  }
 }
 /* USER CODE END 4 */
 
